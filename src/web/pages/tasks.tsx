@@ -386,7 +386,7 @@ function LoadError({
   retry,
 }: {
   what: string;
-  error?: string;
+  error: string;
   refreshing: boolean;
   retry(): Promise<unknown>;
 }) {
