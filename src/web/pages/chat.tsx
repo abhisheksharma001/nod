@@ -25,10 +25,10 @@ import type {
 import type { SuggestedTask, TaskSuggestions } from '../../shared/onboarding';
 import type { TrustView } from '../../shared/trust';
 import { appPages } from '../../shared/app-links';
-import type { QuestionAnswer } from '../../shared/answer-choices';
+import { choiceAnswerText, type QuestionAnswer } from '../../shared/answer-choices';
 import { integrationMetadata, integrationServices } from '../../shared/integrations';
 import { moreIdeasLine } from '../../shared/sender-apps';
-import { presentationText } from '../../shared/presentation';
+import { presentationChoices, presentationPick, presentationText } from '../../shared/presentation';
 import { classifyVerificationReply, securityCodeIn } from '../../shared/verification-code';
 import { ChatTools } from '../components/chat-tools';
 import { ServiceLogo } from '../components/service-logo';
@@ -37,7 +37,6 @@ import { MessageBubble, WorkLabel, type MessageWork } from '../components/messag
 import { conversationFiles } from '../components/attachment-card';
 import { ArtifactWorkspace } from '../components/artifact-drawer';
 import { PrivateEntryWorkspace } from '../components/private-entry';
-import { ChatNotifications } from '../components/chat-notifications';
 import { BrandMark } from '../components/brand';
 import { FeedbackLauncher } from '../components/feedback-discovery';
 import { Button, Notice } from '../components/ui';
@@ -84,10 +83,10 @@ function verificationFailure(
   ambiguous: boolean,
 ) {
   if (ambiguous)
-    return 'More than one sign-in needs a code. Reply to the verification request you want to complete.';
+    return 'More than one payment needs a security code. Reply to the payment request you want to complete.';
   if (status === 'unavailable')
-    return 'The result could not be confirmed. Check the sign-in or payment before trying again.';
-  return 'The verification code could not be confirmed. Check the sign-in request and try again.';
+    return 'The result could not be confirmed. Check the payment before trying again.';
+  return 'The security code could not be confirmed. Check the payment request and try again.';
 }
 function scrollBehavior(): ScrollBehavior {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
@@ -147,7 +146,7 @@ function Working({
   const found = items.find((item) => !item.background && !item.taskId);
   const chat = found?.doing === 'queued' ? undefined : found;
   const thinking = !writing && (Boolean(found) || sending);
-  const receipt = items.some((item) => !item.background && item.received)
+  const receipt = items.some((item) => !item.background && !item.taskId && item.received)
     ? 'Got your message. I’ll read it after this step.'
     : null;
   if (!thinking && !label && !receipt && routed)
@@ -155,7 +154,7 @@ function Working({
       <div className="thinking">
         <NodGlyph size={28} mode="thinking" />
         <div className="working-details">
-          <WorkLabel work={routed} />
+          <WorkLabel work={routed} mark={false} />
         </div>
       </div>
     );
@@ -905,14 +904,10 @@ export function Chat({
   const [welcoming, setWelcoming] = useState(
     () => allMessages.length === 0 && !working && state.configuration.llmReady,
   );
-  const introduction = usePageData<{ messageId: string | null }>('/api/onboarding/introduction');
   useEffect(() => {
     if (!welcoming) return;
     void post('/api/account/welcome', {})
-      .then(() => {
-        void introduction.refresh();
-        return refresh();
-      })
+      .then(() => refresh())
       .catch((cause) => setError(errorMessage(cause)))
       .finally(() => setWelcoming(false));
   }, []);
@@ -937,12 +932,12 @@ export function Chat({
   };
   for (const id of streamTimes.current.keys())
     if (!streamIds.has(id)) streamTimes.current.delete(id);
-  const codeRequests = new Map(
+  const codeRequests = new Set(
     (state.verificationRequests ?? []).flatMap((request) => {
       const target = allMessages.findLast(
         (message) => message.role === 'assistant' && message.turnId === request.turnId,
       );
-      return target ? [[target.id, request.kind] as const] : [];
+      return target ? [target.id] : [];
     }),
   );
   const displayMessages: Message[] = [
@@ -968,6 +963,54 @@ export function Chat({
           ...collapseScreenshotMessages(displayMessages.slice(unreadIndex)),
         ]
       : collapseScreenshotMessages(displayMessages);
+  const cardQuestions = new Map<string, Message>();
+  const questionsOnCard = new Set<string>();
+  visibleMessages.forEach((question, index) => {
+    const options = question.answerChoices?.options;
+    if (question.role !== 'assistant' || !options) return;
+    for (const card of visibleMessages.slice(Math.max(0, index - 3), index).reverse()) {
+      if (card.role !== 'assistant') return;
+      const pick = card.presentation && presentationPick(card.presentation);
+      if (!pick) continue;
+      if (
+        card.turnId === question.turnId &&
+        pick.choices.length === options.length &&
+        pick.choices.every((choice, at) => choice.label === options[at]!.label)
+      ) {
+        cardQuestions.set(card.id, question);
+        questionsOnCard.add(question.id);
+      }
+      return;
+    }
+  });
+  const cardOptionTexts = new Map<string, Set<string>>();
+  for (const message of visibleMessages) {
+    if (
+      message.role !== 'assistant' ||
+      !message.presentation ||
+      presentationPick(message.presentation)
+    )
+      continue;
+    const choices = presentationChoices(message.presentation);
+    if (choices.length)
+      cardOptionTexts.set(
+        message.id,
+        new Set(
+          choices.map((choice, index) => choiceAnswerText([{ ...choice, id: String(index) }])),
+        ),
+      );
+  }
+  const cardChoices = new Map<string, string>();
+  for (const message of visibleMessages)
+    if (
+      message.role === 'user' &&
+      message.replyTo?.role === 'assistant' &&
+      !cardChoices.has(message.replyTo.id) &&
+      cardOptionTexts.has(message.replyTo.id) &&
+      (message.cardChoice || cardOptionTexts.get(message.replyTo.id)!.has(message.text))
+    )
+      cardChoices.set(message.replyTo.id, message.text);
+  const lastOwnerIndex = visibleMessages.findLastIndex((message) => message.role === 'user');
   const fileKey = visibleMessages
     .map(
       (message) =>
@@ -1323,6 +1366,8 @@ export function Chat({
         state.pendingAnswerChoiceMessageIds?.includes(reply.id))
         ? { custom: true }
         : undefined;
+    const cardChoice =
+      source === 'answer_choice' && !questionAnswer && !approvalAnswer && Boolean(replyId);
     const directAnswer = source === 'answer_choice' || source === 'approval_card';
     const captureAnalytics = analyticsForCurrentSession();
     const sentThread = threadId;
@@ -1339,19 +1384,13 @@ export function Chat({
     );
     const explicitVerification =
       classifyVerificationReply(value).kind !== 'ordinary' || Boolean(securityCodeIn(value));
-    let privateVerification =
-      (classifyVerificationReply(value).kind !== 'ordinary' &&
-        verificationRequests.some((request) => request.kind === 'otp')) ||
-      (Boolean(securityCodeIn(value)) &&
-        verificationRequests.some((request) => request.kind === 'payment'));
+    let privateVerification = Boolean(securityCodeIn(value)) && verificationRequests.length > 0;
     const verificationRequestId =
       privateVerification && verificationRequests.length === 1
         ? verificationRequests[0].id
         : undefined;
     let verificationStatus: SubmitMessageResponse['verificationStatus'];
-    const masked = verificationRequests.every((request) => request.kind === 'payment')
-      ? 'Security code sent securely.'
-      : 'Verification code sent securely.';
+    const masked = 'Security code sent securely.';
     const recordingKey = recording && recordingSource(recording);
     if (recordingKey && !recordingIds.current.has(recordingKey))
       recordingIds.current.set(recordingKey, crypto.randomUUID());
@@ -1443,6 +1482,7 @@ export function Chat({
       ...((questionAnswer || approvalAnswer) && value.trim() && !attachments.length && !recording
         ? { cardAnswer: true as const }
         : {}),
+      ...(cardChoice ? { cardChoice: true as const } : {}),
       ...(reply
         ? {
             replyToMessageId: reply.id,
@@ -1550,6 +1590,7 @@ export function Chat({
           ...(seenMessageId ? { seenMessageId } : {}),
           ...(verificationRequestId ? { verificationRequestId } : {}),
           ...(questionAnswer ? { questionAnswer } : {}),
+          ...(cardChoice ? { cardChoice: true } : {}),
           ...(approvalAnswer ? { approvalAnswer } : {}),
         });
       submittedBody = messageBody;
@@ -1706,7 +1747,7 @@ export function Chat({
       setOptimistic((current) => current.filter((item) => item.message.id !== id));
       const failure = privateVerification
         ? attachments.length
-          ? 'Send the verification code by itself, without attachments.'
+          ? 'Send the security code by itself, without attachments.'
           : verificationFailure(verificationStatus, verificationRequests.length > 1)
         : errorMessage(cause);
       if (!directAnswer) setError(failure);
@@ -2357,11 +2398,18 @@ export function Chat({
                       message.createdAt,
                       dateFormat,
                     )) && (
-                    <div className="day-divider">
+                    <div
+                      className="day-divider"
+                      ref={
+                        !index && !hasEarlier && message.id === unreadBoundary
+                          ? unreadDivider
+                          : undefined
+                      }
+                    >
                       <span>{formatDayLabel(message.createdAt, dateFormat)}</span>
                     </div>
                   )}
-                  {message.id === unreadBoundary && (
+                  {message.id === unreadBoundary && (index > 0 || hasEarlier) && (
                     <div
                       className="unread-divider"
                       ref={unreadDivider}
@@ -2415,29 +2463,98 @@ export function Chat({
                       }
                       taskStopped={approvalTask(message)?.status === 'cancelled'}
                       answersDisabled={sending || !state.configuration.llmReady || welcoming}
+                      onRetry={
+                        message.role === 'assistant' &&
+                        message.retryable &&
+                        index === visibleMessages.length - 1 &&
+                        !sending &&
+                        !state.turns.some(
+                          (turn) => turn.status === 'running' || turn.status === 'queued',
+                        ) &&
+                        state.configuration.llmReady
+                          ? () => {
+                              void send(
+                                'Continue',
+                                [],
+                                { id: message.id, role: 'assistant', text: message.text },
+                                'composer',
+                              );
+                            }
+                          : undefined
+                      }
+                      pickQuestion={cardQuestions.get(message.id)}
+                      choicesOnCard={questionsOnCard.has(message.id)}
+                      chosenText={cardChoices.get(message.id)}
+                      onChoose={
+                        message.presentation?.type !== 'draft' ||
+                        index > lastOwnerIndex ||
+                        cardChoices.has(message.id)
+                          ? async (value) => {
+                              const replying = (id?: string) => id === message.id;
+                              if (replying(replyTo?.id) && composer.current?.hasDraft()) {
+                                composer.current.focus();
+                                throw new Error(
+                                  'Send your answer from the composer to include your edits.',
+                                );
+                              }
+                              const result = await send(
+                                value,
+                                [],
+                                { id: message.id, role: 'assistant', text: message.text },
+                                'answer_choice',
+                              );
+                              if (!result.sent && result.error) throw new Error(result.error);
+                              if (
+                                result.sent &&
+                                replying(replyTo?.id) &&
+                                !composer.current?.hasDraft()
+                              )
+                                setReplyTo((current) => (replying(current?.id) ? null : current));
+                              return result.sent;
+                            }
+                          : undefined
+                      }
                       onAnswer={async (value, answer) => {
-                        if (replyTo?.id === message.id && composer.current?.hasDraft()) {
+                        const target = cardQuestions.get(message.id) ?? message;
+                        const replying = (id?: string) => id === message.id || id === target.id;
+                        if (replying(replyTo?.id) && composer.current?.hasDraft()) {
                           composer.current.focus();
                           throw new Error(
                             'Send your answer from the composer to include your edits.',
                           );
                         }
+                        if (
+                          target.interaction?.id &&
+                          target.interaction.status === 'open' &&
+                          'choiceIds' in answer &&
+                          !answer.custom
+                        ) {
+                          try {
+                            await post(`/api/interactions/${target.interaction.id}/select`, {
+                              optionIds: answer.choiceIds,
+                            });
+                            if (replying(replyTo?.id) && !composer.current?.hasDraft())
+                              setReplyTo((current) => (replying(current?.id) ? null : current));
+                            return true;
+                          } catch (caught) {
+                            const code = (caught as { code?: string })?.code;
+                            if (code === 'interaction_closed' || code === 'interaction_expired')
+                              return 'unavailable';
+                            throw caught;
+                          }
+                        }
                         const result = await send(
                           value,
                           [],
-                          { id: message.id, role: 'assistant', text: message.text },
+                          { id: target.id, role: 'assistant', text: target.text },
                           'answer_choice',
                           undefined,
                           answer,
                         );
                         if (result.questionUnavailable) return 'unavailable';
                         if (!result.sent && result.error) throw new Error(result.error);
-                        if (
-                          result.sent &&
-                          replyTo?.id === message.id &&
-                          !composer.current?.hasDraft()
-                        )
-                          setReplyTo((current) => (current?.id === message.id ? null : current));
+                        if (result.sent && replying(replyTo?.id) && !composer.current?.hasDraft())
+                          setReplyTo((current) => (replying(current?.id) ? null : current));
                         return result.sent;
                       }}
                       onApprove={
@@ -2459,7 +2576,7 @@ export function Chat({
                             }
                           : undefined
                       }
-                      codeRequest={codeRequests.get(message.id)}
+                      codeRequest={codeRequests.has(message.id)}
                       pendingAudio={
                         optimistic.find((item) => item.message.id === message.id)?.audio
                       }
@@ -2501,9 +2618,6 @@ export function Chat({
                           : undefined
                       }
                     />
-                  )}
-                  {message.id === introduction.data?.messageId && (
-                    <ChatNotifications ownerId={ownerId} messageId={message.id} />
                   )}
                 </Fragment>
               ))}
