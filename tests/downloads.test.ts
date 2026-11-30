@@ -59,14 +59,19 @@ async function createDownloadBrowser(root: string) {
       });
     },
   });
-  const launch: BrowserBridgeLauncher = () => {
+  const launch: BrowserBridgeLauncher = (_command, args) => {
     const process = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),
       stdout: new PassThrough(),
       stderr: new PassThrough(),
       kill: () => true,
     });
-    void runBrowserBridge({ socketPath, input: process.stdin, output: process.stdout }).then(
+    void runBrowserBridge({
+      socketPath,
+      input: process.stdin,
+      output: process.stdout,
+      multiplex: args.includes('--multiplex'),
+    }).then(
       () => process.emit('close', 0),
       () => process.emit('close', 1),
     );
@@ -229,18 +234,7 @@ test(
           await computer.close('attachment');
           await computer.act('popup', { action: 'open', url: `${fixture.origin}/session` });
           const beforePopup = fixture.authenticatedDownloads();
-          try {
-            await computer.act('popup', { action: 'click', selector: '#popup' });
-          } catch (error) {
-            if (
-              !(error instanceof Error) ||
-              !(error.cause instanceof BrowserActionError) ||
-              error.cause.code !== 'browser_observation_failed'
-            )
-              throw error;
-            assert.ok((await computer.screenshot('popup'))?.length);
-            assert.equal(computer.screenStatus!('popup').state, 'live');
-          }
+          await computer.act('popup', { action: 'click', selector: '#popup' });
           assert.deepEqual(
             (await computer.download!('popup', { name: 'popup.pdf' })).bytes,
             browserDownloadPdf,

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { previewableUrl } from './link-preview.ts';
+import { appPagePath, appPageUrl } from './app-links.ts';
+import { previewableUrl, publicActionUrl } from './link-preview.ts';
 
 const text = (length: number) =>
   z
@@ -12,7 +13,21 @@ const url = text(2048)
   .refine((value) => Boolean(previewableUrl(value)?.startsWith('https://')), {
     message: 'Use a public HTTPS source without credentials or private links.',
   })
-  .transform((value) => previewableUrl(value)!);
+  .transform((value) => {
+    const kept = publicActionUrl(value);
+    return kept &&
+      !/=|token|secret|password|passcode|credential|signature|session|auth/i.test(
+        decodeURIComponent(new URL(kept).hash),
+      )
+      ? kept
+      : previewableUrl(value)!;
+  });
+const actionUrl = text(2048)
+  .refine((value) => Boolean(appPagePath(value.trim()) || publicActionUrl(value.trim())), {
+    message:
+      'Use a public HTTPS link without credentials, auth paths or sensitive query tokens, or an allowed Nod page path.',
+  })
+  .transform((value) => appPagePath(value.trim()) ?? publicActionUrl(value.trim())!);
 const common = {
   version: z.literal(1),
   title: text(120),
@@ -151,11 +166,23 @@ const scheduleRunPresentation = z.strictObject({
   skipped: z.array(z.strictObject({ at: instant, reason: z.enum(['stopped', 'paused']) })).max(100),
   reason: text(2400).optional(),
   code: text(40).optional(),
-  link: z.enum(['server', 'models']).optional(),
+  link: z.enum(['server', 'models', 'usage']).optional(),
   nextRunAt: instant.optional(),
   timeZone: text(80),
 });
 export type ScheduleRunPresentation = z.infer<typeof scheduleRunPresentation>;
+
+export const scheduleLateAfterMs = 10 * 60_000;
+
+export function scheduleRunLate(run: Pick<ScheduleRunPresentation, 'dueAt' | 'startedAt'>) {
+  return Date.parse(run.startedAt) - Date.parse(run.dueAt) > scheduleLateAfterMs;
+}
+
+export function scheduleRunText(
+  run: Pick<ScheduleRunPresentation, 'title' | 'dueAt' | 'startedAt'>,
+) {
+  return `“${run.title}” ${scheduleRunLate(run) ? "didn't run on time, but it has run now" : 'ran after skipped runs'}. You don't need to do anything.`;
+}
 
 const fact = z.strictObject({ label: text(80), value: text(400) });
 const place = z.strictObject({
@@ -382,6 +409,15 @@ const factsPresentation = z.strictObject({
   status: status
     .describe('Only a state the evidence establishes, such as Confirmed or Pending.')
     .optional(),
+  reference: z
+    .strictObject({
+      label: text(40).describe('What the code is, e.g. Confirmation, Order, Ticket, Booking ref.'),
+      value: text(80).describe('The exact reference, booking code or ID from the source.'),
+    })
+    .describe(
+      'The primary confirmation code, booking reference, order number or record ID so the owner can verify and copy it.',
+    )
+    .optional(),
   stats: z
     .array(
       z.strictObject({
@@ -395,8 +431,24 @@ const factsPresentation = z.strictObject({
     .describe('One to four headline figures shown large above the details.')
     .optional(),
   items: z
-    .array(fact.extend({ strong: z.boolean().describe('A total or the key figure.').optional() }))
+    .array(
+      fact.extend({
+        strong: z.boolean().describe('A total or the key figure.').optional(),
+        copy: z.boolean().describe('Show a copy button for an ID, code or reference.').optional(),
+      }),
+    )
     .max(20)
+    .optional(),
+  action: z
+    .strictObject({
+      label: text(60)
+        .describe('Button label, e.g. View booking, Open cart, View order, Open Scheduled.')
+        .optional(),
+      url: actionUrl.describe(
+        'Public HTTPS link or allowed Nod page path (e.g. /tasks, /vault) where the owner can inspect or confirm the result.',
+      ),
+    })
+    .describe('Primary link to open and verify the result on its site or in Nod.')
     .optional(),
   note: text(220)
     .describe('One short line of context not already in the title; omit if redundant.')
@@ -503,14 +555,16 @@ const searchPage = (url: string) =>
 const ownPage = (url: string) => !mapPage(url) && !searchPage(url);
 
 export function pictureSlots(value: Presentation | undefined): PictureSlot[] {
-  if (value?.type === 'items')
+  if (value?.type === 'items') {
+    const statusList = value.items.some((item) => item.status);
     return value.items.map((item, index) => {
       if (index >= 8) return null;
       if (typeof item.image === 'string') return { url: item.image, fallback: false };
-      if (!item.image && item.url && !item.route && ownPage(item.url))
+      if (!statusList && !item.image && item.url && !item.route && ownPage(item.url))
         return { url: item.url, fallback: true };
       return null;
     });
+  }
   if (value?.type === 'compare')
     return value.columns.map((column) => {
       if (typeof column !== 'object') return null;
@@ -755,8 +809,14 @@ export const presentationSchema = z
           invalid('A pie or donut chart must contain a positive value.');
       }
     }
-    if (value.type === 'facts' && !value.items?.length && !value.stats?.length)
-      invalid('A facts card needs items or stats.');
+    if (
+      value.type === 'facts' &&
+      !value.items?.length &&
+      !value.stats?.length &&
+      !value.reference &&
+      !value.action
+    )
+      invalid('A facts card needs items, stats, a reference or an action.');
     if (
       value.type === 'compare' &&
       value.winner !== undefined &&
@@ -825,10 +885,7 @@ function pickLabels(value: Presentation) {
 export const draftSendLabel = 'Send it';
 
 export function presentationChoices(value: Presentation) {
-  if (value.type === 'compare') return pickLabels(value);
   if (value.type === 'draft' && value.status === 'draft') return [{ label: draftSendLabel }];
-  if (value.type === 'items' && value.items.length >= 2 && value.items.length <= 6)
-    return pickLabels(value);
   return [];
 }
 
@@ -1295,9 +1352,15 @@ export function presentationText(value: Presentation) {
   }
   if (value.type === 'facts') {
     if (value.status) lines.push(value.status.label);
+    if (value.reference) lines.push(`${value.reference.label}: ${value.reference.value}`);
     for (const stat of value.stats ?? [])
       lines.push([`${stat.label}: ${stat.value}`, stat.sub].filter(Boolean).join(' · '));
     for (const item of value.items ?? []) lines.push(`${item.label}: ${item.value}`);
+    if (value.action) {
+      const appPath = appPagePath(value.action.url);
+      const href = appPath ? appPageUrl(appPath) : value.action.url;
+      lines.push(value.action.label ? `${value.action.label}: ${href}` : href);
+    }
   }
   if (value.type === 'compare') {
     if (value.verdict) lines.push(value.verdict);

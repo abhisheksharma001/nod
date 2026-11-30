@@ -30,10 +30,11 @@ import {
   appConfirmation,
   ContextLimitError,
   ModelRequestError,
+  InvalidToolCallsError,
   OutputLimitError,
   ToolFailureError,
 } from '../ports/agent.ts';
-import type { Computer, Workspace } from '../ports/computer.ts';
+import type { Computer, Workspace, WorkspaceSession } from '../ports/computer.ts';
 import { BrowserActionError } from '../ports/computer.ts';
 import { threadIdentity } from '../ports/thread-identity.ts';
 import {
@@ -48,40 +49,71 @@ import {
   systemPrompt,
 } from './prompt.ts';
 import { untrustedBlock } from '../shared/untrusted.ts';
+import { shorten } from '../shared/text.ts';
 import { currentUserTime, localResultTimes } from './time-context.ts';
-import { connectedTools, mcpNamespaces, nodTools } from './tools.ts';
+import { connectedTools, mcpNamespaces, nodTools, normalizePresentationInput } from './tools.ts';
 import type { ReplyDelivery, Turn } from './turn.ts';
 import type { ExecutionScope, WorkspaceCommandRecord } from '../shared/execution.ts';
 import type { MemoryBrief } from '../ports/memory-recall.ts';
 import { delimit } from './untrusted.ts';
 
 const imageBytes = (5 * 1024 * 1024 * 3) / 4;
+const invalidToolCall =
+  /^(?:Validation failed for tool |Invalid (?:arguments for tool |[\w ]+ (?:input[.:]|arguments(?: at|[.:])))|Tool \S+ not found)/;
+const repeatedToolFailure =
+  /^(?:This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run)/;
 function toolProgress() {
   const failures = new Map<string, { count: number; error: string }>();
+  const failed = () => [...failures].find(([, failure]) => failure.count >= 5);
   return {
-    get error() {
-      const failed = [...failures].find(([, failure]) => failure.count >= 5);
-      return failed
-        ? `The ${failed[0]} tool failed five times without a successful call. Last failure: ${failed[1].error}`
-        : undefined;
+    rejected(name: string) {
+      const failure = failures.get(name);
+      return Boolean(failure && invalidToolCall.test(failure.error));
+    },
+    failure(redact: (text: string) => string) {
+      const stop = failed();
+      if (!stop) return;
+      const [name, { error }] = stop;
+      const message = redact(
+        `The ${name} tool failed five times without a successful call. Last failure: ${error}`,
+      );
+      return invalidToolCall.test(error)
+        ? new InvalidToolCallsError(message)
+        : new ToolFailureError(message);
     },
     stopped(results: AgentToolOutcome[] = []) {
       for (const result of results) {
         if (result.error === undefined) failures.delete(result.name);
-        else if (
-          /^(?:Validation failed for tool |Invalid (?:arguments for tool |[\w ]+ (?:input[.:]|arguments(?: at|[.:])))|Tool \S+ not found|This source (?:failed during this check|check has reached its read limit)|Nod could not confirm it was still on the page and control it checked|(?:This connected|The selected) account changed\.|The trust check couldn|The action review model is unavailable|Nod could not write an accurate confirmation|The workspace command did not run)/.test(
-            result.error,
-          )
-        ) {
+        else if (invalidToolCall.test(result.error) || repeatedToolFailure.test(result.error)) {
           failures.set(result.name, {
             count: (failures.get(result.name)?.count ?? 0) + 1,
             error: result.error,
           });
         }
       }
-      return [...failures.values()].some((failure) => failure.count >= 5);
+      return failed() !== undefined;
     },
   };
+}
+function withoutCard(error: { path: string; schema: unknown }, params: unknown) {
+  if (
+    error.path !== '/presentation' ||
+    (error.schema as Record<symbol, unknown>)[Kind] !== 'NodPresentation'
+  )
+    return;
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return;
+  const { presentation, ...rest } = params as Record<string, unknown>;
+  if (typeof rest.text !== 'string' || !rest.text.trim()) return;
+  if (!presentation || typeof presentation !== 'object' || Array.isArray(presentation)) return;
+  if ('pick' in presentation) return;
+  return rest;
+}
+function withNote(output: unknown, note: string) {
+  if (isToolResult(output))
+    return { ...output, content: [...output.content, { type: 'text' as const, text: note }] };
+  return output && typeof output === 'object' && !Array.isArray(output)
+    ? { ...output, note }
+    : { result: output, note };
 }
 const inlineChars = 40_000;
 const imageBudget = 16 * 1024 * 1024;
@@ -122,7 +154,7 @@ const admissions = new AsyncLocalStorage<{
   admit(asks: boolean, read?: boolean): Promise<void>;
 }>();
 const nestedCalls = new AsyncLocalStorage<boolean>();
-const browserTools = new Set(['browser', 'sign_in', 'pay']);
+const browserTools = new Set(['browser', 'browser_run', 'sign_in', 'pay']);
 const confirmationNotice = 'The confirmation question is in chat. Wait for the reply.';
 const reportingTools = new Set(['ask_user', 'send_message', 'share_file']);
 const reportingTaskActions = new Set(['finish', 'list', 'stop', 'update']);
@@ -136,6 +168,7 @@ const delimitedTools = new Set([
   'computer',
   'delegate',
   'browser',
+  'browser_run',
   'sign_in',
   'web_search',
   'fetch_content',
@@ -158,8 +191,7 @@ export function webTarget(name: string, params: unknown, redact: (text: string) 
       .replace(/["“”]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
-    if (!text) return {};
-    return { detail: text.length > 40 ? `${text.slice(0, 39).trimEnd()}…` : text };
+    return text ? { detail: shorten(text, 40) } : {};
   }
   if (name !== 'fetch_content') return {};
   const url = first(input.url, input.urls);
@@ -198,6 +230,39 @@ function isToolResult(value: unknown): value is AgentToolResult {
       );
     })
   );
+}
+
+function withFolders(session: WorkspaceSession, path: string, folders: string[]): WorkspaceSession {
+  let created: Promise<void> | undefined;
+  const ensure = (signal?: AbortSignal) =>
+    (created ??= session
+      .exec(`mkdir -p -- ${folders.map((folder) => `'${folder}'`).join(' ')}`, { signal })
+      .then((result) => {
+        if (result.exitCode)
+          throw new Error(
+            `Nod could not create the working folders for this work (exit code ${result.exitCode}).`,
+          );
+      })
+      .catch((error) => {
+        created = undefined;
+        throw error;
+      }));
+  return {
+    ...session,
+    path,
+    exec: async (command, options) => {
+      await ensure(options?.signal);
+      return session.exec(command, options);
+    },
+    ...(session.runConnectedCli
+      ? {
+          runConnectedCli: async (cli, args, environment, timeoutSeconds) => {
+            await ensure();
+            return session.runConnectedCli!(cli, args, environment, timeoutSeconds);
+          },
+        }
+      : {}),
+  };
 }
 
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -347,6 +412,7 @@ export function createAgentRuntime(dependencies: {
     activeTurns.set(context.turnId, { abort, done });
     signal.addEventListener('abort', abort, { once: true });
 
+    const coordinator = !context.taskContext && !context.background && !context.proactivity;
     let taskResult = '';
     let screened = false;
     const speaks = !context.proactivity && (!context.background || Boolean(context.taskContext));
@@ -421,7 +487,7 @@ export function createAgentRuntime(dependencies: {
       if (!owed.length || owedRefused || !speaks) return;
       owedRefused = true;
       throw new Error(
-        `Not run, and no question was asked: the owner's latest messages have no answer yet. ${question ? 'Put the answer to anything else they asked first, as its own paragraph, then the question alone, and call this again. If the question is all the answer they need, call it again unchanged' : 'Answer them in text now, then call this again'}.`,
+        `Not run, and no question was asked: the owner's latest messages have no answer yet. ${question ? 'Answer anything else they asked first with send_message (or one short lead line before the question), keep the question short, and call this again. If the question is all they need, call it again unchanged' : 'Answer them in text now, then call this again'}.`,
       );
     };
     let unreadRefused = -1;
@@ -523,6 +589,7 @@ export function createAgentRuntime(dependencies: {
 
     const spill = async (text: string) => {
       if (text.length <= inlineChars) return text;
+      if (dependencies.workspace.available?.() === false) return text.slice(0, inlineChars);
       const name = `${randomUUID()}-error.txt`;
       try {
         await dependencies.workspace.writeArtifact(threadId, name, Buffer.from(text), signal);
@@ -740,8 +807,7 @@ export function createAgentRuntime(dependencies: {
             );
           const notice =
             output === confirmationNotice ||
-            (name === 'browser' &&
-              (params as { action?: unknown })?.action === 'steps' &&
+            (name === 'browser_run' &&
               typeof output === 'object' &&
               output !== null &&
               Object.keys(output).join() === 'steps,stopped,result' &&
@@ -867,12 +933,11 @@ export function createAgentRuntime(dependencies: {
       let workspace = rootWorkspace;
       if (context.taskContext) {
         const path = `${rootWorkspace.path}/tasks/${context.taskContext.id}`;
-        const created = await rootWorkspace.exec(
-          `mkdir -p '${path}/drafts' '${path}/outputs' '${rootWorkspace.path}/shared'`,
-          { signal },
-        );
-        if (created.exitCode) throw new Error('The task folder could not be created.');
-        workspace = { ...rootWorkspace, path };
+        workspace = withFolders(rootWorkspace, path, [
+          `${path}/drafts`,
+          `${path}/outputs`,
+          `${rootWorkspace.path}/shared`,
+        ]);
       }
       const browser: Computer = {
         ...computer,
@@ -964,16 +1029,18 @@ export function createAgentRuntime(dependencies: {
                     { additionalProperties: false },
                   )
                 : tool.parameters;
+            const deferredByRole = coordinator && (name === 'computer' || name === 'files');
+            const eager = Boolean(tool.eager && !deferredByRole);
             const deferred = (tool as Partial<Pick<AgentTool, 'deferred'>>).deferred;
             return {
               name,
               description,
               parameters,
-              ...(tool.eager ? { eager: true } : {}),
+              ...(eager ? { eager: true } : {}),
               ...(tool.companions ? { companions: tool.companions } : {}),
               ...(deferred ? { deferred } : {}),
               parallel: Boolean(deferred) || parallelTools.has(name),
-              ...(name === 'send_message' ? { early: true } : {}),
+              ...(name === 'send_message' || name === 'react_to_message' ? { early: true } : {}),
               execute: async (params, options) => {
                 assertActive();
                 if (browserTools.has(name)) await take();
@@ -994,12 +1061,26 @@ export function createAgentRuntime(dependencies: {
                             NodProactiveIssue: proactiveUpdateSchema,
                           }[error.schema[Kind]];
                         if (schema) {
-                          const parsed = schema.safeParse(error.value);
+                          const parsed = schema.safeParse(
+                            error.schema[Kind] === 'NodPresentation'
+                              ? normalizePresentationInput(error.value)
+                              : error.value,
+                          );
                           const issue = !parsed.success ? parsed.error.issues[0] : undefined;
-                          if (issue)
+                          if (issue) {
+                            const problem = `${[error.path, ...issue.path].join('/')}: ${issue.message}`;
+                            const textOnly = progress.rejected(name)
+                              ? withoutCard(error, params)
+                              : undefined;
+                            if (textOnly && Value.Check(parameters, textOnly))
+                              return withNote(
+                                await execute(textOnly),
+                                `The message was delivered without its card, because the card was still invalid at ${problem}. Do not send it again. Read visual-replies before the next card.`,
+                              );
                             throw new Error(
-                              `Invalid ${name} arguments at ${[error.path, ...issue.path].join('/')}: ${issue.message}${error.schema[Kind] === 'NodPresentation' ? `. Correct the presentation and call ${name} again; read visual-replies for its current schema.` : ''}`,
+                              `Invalid ${name} arguments at ${problem}${error.schema[Kind] === 'NodPresentation' ? `. Correct the presentation and call ${name} again; read visual-replies for its current schema.` : ''}`,
                             );
+                          }
                         }
                         throw new Error(
                           `Invalid ${name} arguments${error ? ` at ${error.path || '/'}: ${error.message}` : ''}.`,
@@ -1127,9 +1208,7 @@ export function createAgentRuntime(dependencies: {
           browserId: childBrowser,
         };
         const childPath = `${workspace.path}/.nod/runs/${runId}`;
-        if ((await workspace.exec(`mkdir -p -- '${childPath}'`, { signal })).exitCode)
-          throw new Error('The subagent workspace could not be opened.');
-        assertActive();
+        const childWorkspace = withFolders(workspace, workspace.path, [childPath]);
         let browsed = false;
         let answer = '';
         let partialAnswer = '';
@@ -1156,10 +1235,7 @@ export function createAgentRuntime(dependencies: {
               : JSON.stringify(output);
           const compact = text.trim();
           if (!compact) return;
-          const limit = 1_500;
-          childFindings.push(
-            `${name}: ${compact.length > limit ? `${compact.slice(0, limit)}…` : compact}`,
-          );
+          childFindings.push(`${name}: ${shorten(compact, 1_500)}`);
           if (childFindings.length > maxChildSteps) childFindings.shift();
         };
         const collectedAnswer = () =>
@@ -1210,7 +1286,7 @@ export function createAgentRuntime(dependencies: {
                   return result;
                 },
               })),
-            workspace: { ...workspace, path: childPath },
+            workspace: { ...childWorkspace, path: childPath },
             timeZone: context.timeZone,
             runTool: async (name, params, run, options) => {
               if (capped) return spent();
@@ -1261,8 +1337,8 @@ export function createAgentRuntime(dependencies: {
             `${currentUserTime(context.timeZone)}\nYou are a subagent doing one part of the owner's request: ${title}\n${instruction}\nBe fast and focused: you have at most ${maxChildSteps} tool steps and ${Math.round(childTimeoutMs / 1000)} seconds. Use web_search, fetch_content or a few targeted browser steps; if a site blocks you or takes more than 2–3 tries, report what you found so far instead of looping. Your working directory is ${childPath}. Write new files there. The shared workspace is ${workspace.path}. Give complete file paths in your answer. Return any question or browser blocker to the parent agent. Do not hand your browser to the owner. Your final answer goes back to the parent agent, so include every result it needs.`,
             [],
           );
-          if (childProgress.error)
-            throw new ToolFailureError((dependencies.redactError ?? String)(childProgress.error));
+          const childFailure = childProgress.failure(dependencies.redactError ?? String);
+          if (childFailure) throw childFailure;
           if (childTimedOut && !stopped) {
             completed = true;
             return (
@@ -1324,12 +1400,18 @@ export function createAgentRuntime(dependencies: {
             const bytes =
               (session?.readsImages !== false || dependencies.analyzeImages) && limit > 0
                 ? Buffer.from(
-                    await dependencies.workspace.readArtifact(
-                      threadId,
-                      relative(root, path),
-                      limit,
-                      'attachment',
-                    ),
+                    attachment.id && context.readAttachment
+                      ? await context.readAttachment(
+                          { id: attachment.id, mimeType: attachment.mimeType },
+                          limit,
+                          signal,
+                        )
+                      : await dependencies.workspace.readArtifact(
+                          threadId,
+                          relative(root, path),
+                          limit,
+                          'attachment',
+                        ),
                   )
                 : undefined;
             signal.throwIfAborted();
@@ -1393,7 +1475,9 @@ export function createAgentRuntime(dependencies: {
       const opening = agent.open({
         ...execution,
         ...(context.model ? { model: context.model } : {}),
-        ...(context.taskContext && !context.modelChosen ? { lighterEffort: true } : {}),
+        ...(!context.modelChosen && (context.taskContext || coordinator)
+          ? { lighterEffort: true }
+          : {}),
         automatic: Boolean(context.automatic),
         contextRestart: context.contextRestart,
         ...(context.proactivity ? { restricted: true } : {}),
@@ -1636,8 +1720,8 @@ export function createAgentRuntime(dependencies: {
         );
       }
       signal.throwIfAborted();
-      if (progress.error)
-        throw new ToolFailureError((dependencies.redactError ?? String)(progress.error));
+      const toolFailure = progress.failure(dependencies.redactError ?? String);
+      if (toolFailure) throw toolFailure;
       const paused = () =>
         `Paused at the ${dollars(context.checkIn!.budgetUsd)} check-in. Reply to keep going.`;
       if (modelError)

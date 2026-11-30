@@ -4,10 +4,10 @@ import type { Composio, ToolRouterSession } from '@composio/core';
 import { z } from 'zod';
 import { composioActivity } from './activity.ts';
 import { integrationServices, type IntegrationServiceInfo } from '../../shared/integrations.ts';
+import { shorten } from '../../shared/text.ts';
 import { createComposioFiles } from './downloads.ts';
 import type { createComposioProxy } from './proxy.ts';
 import { readInboxSnippets, readInboxThreads, readSentEmails } from './sent-email.ts';
-import { readVerificationEmails } from './verification-email.ts';
 import {
   connectionCode,
   connectionReason,
@@ -96,9 +96,7 @@ function providerFailure(action: string, result: Record<string, unknown>) {
   ].join('; ');
   const permissions = ['needed', 'provided'].flatMap((field) => {
     const value = data[field] ?? result[field];
-    return typeof value === 'string' && value
-      ? [`${field}: ${value.length > 1000 ? `${value.slice(0, 1000)}…` : value}`]
-      : [];
+    return typeof value === 'string' && value ? [`${field}: ${shorten(value, 1000)}`] : [];
   });
   const text = [...permissions, detail || JSON.stringify(result)].join('; ');
   const log = typeof result.logId === 'string' ? ` (Composio log ${result.logId})` : '';
@@ -746,8 +744,6 @@ export function createComposioProvider(options: {
       userId(ownerId);
       return options.proxy.connectionStatus(url, signal);
     },
-    verificationEmails: (accountId, query, signal) =>
-      readVerificationEmails(client.tools, accountId, query, signal),
     sentEmails: (accountId, signal) => readSentEmails(client.tools, accountId, signal),
     inboxSnippets: (accountId, signal) => readInboxSnippets(client.tools, accountId, signal),
     inboxThreads: (accountId, signal) => readInboxThreads(client.tools, accountId, signal),
