@@ -418,16 +418,16 @@ export function createAgentRuntime(dependencies: {
     const speaks = !context.proactivity && (!context.background || Boolean(context.taskContext));
     const stripToolMarkup = (text: string) => {
       const markup =
-        /^[ \t]*((`|~)\2{2,})(?!\2)[^\n]*\n[\s\S]*?(?:^[ \t]*\1\2*[ \t]*$|(?![\s\S]))|(?<!`)(`+)(?!`)|<(?:antml:)?(function_calls(?=>)|invoke(?=\s+name=))[\s\S]*?(?:<\/(?:antml:)?\4>|(?![\s\S]))|<\/(?:antml:)?(?:invoke|function_calls|parameter)>/gim;
+        /^[ \t]*(?:(`{3,})(?!`)[^\n]*\n[\s\S]*?(?:^[ \t]*\1`*[ \t]*$|(?![\s\S]))|(~{3,})(?!~)[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*$|(?![\s\S])))|(?<!`)(`+)(?!`)|<(?:antml:)?(function_calls(?=>)|invoke(?=\s+name=))[\s\S]*?(?:<\/(?:antml:)?\4>|(?![\s\S]))|<\/(?:antml:)?(?:invoke|function_calls|parameter)>/gim;
       const runs = /`+/g;
       const lastRun = new Map<number, number>();
       let lineEnd = -1;
       let kept = '';
       let from = 0;
       for (let match = markup.exec(text); match; match = markup.exec(text)) {
-        const [, fence, , ticks] = match;
+        const [, tickFence, tildeFence, ticks] = match;
         if (!ticks) {
-          if (!fence) {
+          if (!tickFence && !tildeFence) {
             kept += text.slice(from, match.index);
             from = markup.lastIndex;
           }
