@@ -41,7 +41,7 @@ export const analyticsTool = z.enum([
   'apps',
   'ask_user',
   'browser',
-  'browser_session',
+  'browser_run',
   'computer',
   'create_audio',
   'delegate',
@@ -142,6 +142,11 @@ export const analyticsEvent = z.discriminatedUnion('event', [
               'chart',
               'apps',
               'diagram',
+              'items',
+              'schedule',
+              'facts',
+              'compare',
+              'draft',
             ]),
             count: z.literal(1),
           })
@@ -244,6 +249,8 @@ export const analyticsEvent = z.discriminatedUnion('event', [
               'tools_unsupported',
               'quota_exhausted',
               'context_too_large',
+              'output_limit',
+              'invalid_tool_calls',
             ])
             .optional(),
           provider_status: z.number().int().min(100).max(599).optional(),
@@ -402,6 +409,18 @@ export const analyticsEvent = z.discriminatedUnion('event', [
             connected_app_type_count === connected_app_types.length &&
             new Set(connected_app_types).size === connected_app_types.length,
         ),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('onboarding_offer_sent'),
+      properties: z.object({ kind: z.enum(['immediate', 'ongoing']) }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      event: z.literal('onboarding_offer_answered'),
+      properties: z.object({ started: z.boolean() }).strict(),
     })
     .strict(),
   z

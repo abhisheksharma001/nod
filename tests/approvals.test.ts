@@ -28,12 +28,7 @@ import type { MemoryCurator } from '../src/ports/memory-curator.ts';
 import { IntegrationConnectionError } from '../src/ports/integrations.ts';
 import { telegramText, whatsappText } from '../src/providers/chat-sdk/format.ts';
 import { createAnalytics, snapshotAnalytics } from '../src/server/analytics.ts';
-import {
-  accessCookie,
-  accessKey,
-  credentialRequestKey,
-  registerLocalAccess,
-} from '../src/server/access.ts';
+import { accessCookie, accessKey, registerLocalAccess } from '../src/server/access.ts';
 import { appConfirmation } from '../src/ports/agent.ts';
 import type {
   ApprovalDescription,
@@ -1404,12 +1399,6 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
     await chmod(join(root, 'access-key'), 0o644);
     assert.equal(await accessKey(root), key);
     assert.equal((await stat(join(root, 'access-key'))).mode & 0o777, 0o600);
-    const requestKeys = await Promise.all(
-      Array.from({ length: 4 }, () => credentialRequestKey(root)),
-    );
-    assert.equal(new Set(requestKeys).size, 1);
-    assert.equal(requestKeys[0] === key, false);
-    assert.equal((await stat(join(root, 'credential-request-key'))).mode & 0o777, 0o600);
     registerLocalAccess(app, 4310, { key });
     app.post('/api/fixture', async () => ({ ok: true }));
     app.get('/api/privacy', async () => ({ content: null }));
@@ -1463,7 +1452,6 @@ test('localhost access requires the owner key and rejects foreign Host, Origin a
         cookie: `nod-access-4310=${randomBytes(32).toString('base64url')}`,
       },
       { host: 'localhost:4310', cookie: `nod-access-4311=${key}` },
-      { host: 'localhost:4310', cookie: `nod-access-4310=${requestKeys[0]}` },
       { host: 'localhost:4310', 'x-nod-desktop-token': key },
     ])
       assert.equal(
@@ -1883,7 +1871,7 @@ test(
         const index = (input.userMessages ?? []).findLastIndex(
           (message: { text: string }) => message.text === text,
         );
-        return index < 0 ? { run: false } : { run: true, source: `message:${index}`, terms: [] };
+        return index < 0 ? { run: false } : { run: true, source: `message:${index}` };
       };
       t.beforeEach(() => {
         aligned = false;
@@ -1929,7 +1917,7 @@ test(
           if (yes && typeof yes === 'object') return yes;
           return {
             run: yes,
-            ...(yes === true ? { source: cite(input), terms: [] } : {}),
+            ...(yes === true ? { source: cite(input) } : {}),
             ...(ruled ? { rule: true } : {}),
           };
         },
@@ -2401,9 +2389,11 @@ test(
         await finish(empty.turnId, 'cancelled');
 
         const invented = await begin('Email Ana the synthetic invoice.');
-        aligned = () => ({ run: true, source: 'message:99', terms: [] });
+        aligned = () => ({ run: true, source: 'message:99' });
         await checkWith(invented);
-        assert.deepEqual(unusable(), [{ name: 'TrustCheckUnusable', code: 'basis_rejected' }]);
+        assert.deepEqual(unusable(), [
+          { name: 'TrustCheckUnusable', code: 'basis_rejected:out_of_range' },
+        ]);
         await finish(invented.turnId, 'cancelled');
 
         const declined = await begin('Email Ana the synthetic invoice.');
@@ -2439,7 +2429,7 @@ test(
               args.step === 'click' &&
               args.control?.[0]?.name === 'Create' &&
               index >= 0
-              ? { run: true, source: `message:${index}`, terms: [] }
+              ? { run: true, source: `message:${index}` }
               : false;
           };
 
@@ -2665,7 +2655,6 @@ test(
             review: async (_instructions, input) => ({
               run: true,
               source: cite(input),
-              terms: [],
             }),
           });
           const args = email('ana@example.test');
@@ -3405,7 +3394,7 @@ test(
             () => {
               throw new Error('Synthetic checker failure.');
             },
-            () => ({ run: true, source: 'schedule:9', terms: [] }),
+            () => ({ run: true, source: 'schedule:9' }),
           ]) {
             aligned = undecided;
             for (const turn of [event, authorized])
@@ -3875,12 +3864,12 @@ test(
           const group = await begin('Open my work dashboard.');
           const target = {
             origin: 'https://workspace.example.test',
-            kind: 'session' as const,
+            kind: 'sign_in' as const,
             itemId: first,
           };
           const session = await access.authorize(group, target);
           assert.ok('details' in session);
-          assert.deepEqual(reviews.at(-1)?.action.name, 'NOD_browser_session');
+          assert.deepEqual(reviews.at(-1)?.action.name, 'NOD_sign_in');
           const groupResumed = await confirmAccess(group, session.args);
           const afterGroup = reviews.length;
           assert.deepEqual(await access.authorize(groupResumed, target), {
@@ -3903,7 +3892,6 @@ test(
           );
           for (const other of [
             { origin: site, kind: 'sign_in' as const, itemId: second },
-            { origin: site, kind: 'session' as const, itemId: first },
             { origin: 'https://other.example.test', kind: 'sign_in' as const, itemId: first },
           ])
             assert.ok('details' in (await access.authorize(resumed, other)));
@@ -3942,7 +3930,7 @@ test(
           const background = await begin('Synthetic background work', { source: 'event' });
           const verdict = await access.authorize(background, {
             origin: site,
-            kind: 'session',
+            kind: 'sign_in',
             itemId: first,
           });
           assert.ok('details' in verdict);
