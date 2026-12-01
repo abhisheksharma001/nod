@@ -1846,8 +1846,7 @@ test('a paged MCP tool list is read whole or fails', { timeout: 10_000 }, async 
   pages = Infinity;
   const running = transport.callTool(endpoint, {}, 'tool-0', {});
   running.catch(() => {});
-  await assert.rejects(transport.listTools(endpoint, {}), /did not end/);
-  finish();
+  await assert.rejects(transport.listTools(endpoint, {}), /did not end/).finally(finish);
   assert.deepEqual(await running, { content: [] });
 });
 
