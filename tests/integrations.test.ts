@@ -1809,13 +1809,18 @@ test('a paged MCP tool list is read whole or fails', { timeout: 10_000 }, async 
   let pages = 25;
   let finish!: () => void;
   const finished = new Promise<void>((resolve) => (finish = resolve));
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => (start = resolve));
   const transport = createDiscoveredTransport(
     async (input, init) => {
       const request = new Request(input, init);
       if (request.method === 'GET') return new Response(null, { status: 405 });
       const message = JSON.parse(await request.text());
       if (message.id === undefined) return new Response(null, { status: 202 });
-      if (message.method === 'tools/call') await finished;
+      if (message.method === 'tools/call') {
+        start();
+        await finished;
+      }
       const page = Number(message.params?.cursor ?? 0);
       return Response.json({
         jsonrpc: '2.0',
@@ -1846,6 +1851,7 @@ test('a paged MCP tool list is read whole or fails', { timeout: 10_000 }, async 
   pages = Infinity;
   const running = transport.callTool(endpoint, {}, 'tool-0', {});
   running.catch(() => {});
+  await started;
   await assert.rejects(transport.listTools(endpoint, {}), /did not end/).finally(finish);
   assert.deepEqual(await running, { content: [] });
 });
