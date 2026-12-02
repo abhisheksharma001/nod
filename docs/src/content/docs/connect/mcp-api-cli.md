@@ -51,7 +51,7 @@ Ask Nod to connect a service it can't find in the app catalog. Nod proposes a wa
 
 | Access path | What Nod calls                                                 | How it signs in                                    |
 | ----------- | -------------------------------------------------------------- | -------------------------------------------------- |
-| MCP server  | Tools on a public HTTPS MCP server, or a private one you enter | A token in a header, OAuth sign-in, or no sign-in  |
+| MCP server  | Tools on a public HTTPS MCP server, or a private one you enter | A token in a header, or OAuth sign-in              |
 | HTTP API    | A method and path on the API                                   | A token in a header, or OAuth sign-in              |
 | CLI         | A command with arguments                                       | Tokens and other settings in environment variables |
 
