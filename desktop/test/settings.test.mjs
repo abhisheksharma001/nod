@@ -758,7 +758,7 @@ async function runningDesktop(
     },
     protocol: { registerSchemesAsPrivileged() {} },
     dialog: {
-      showMessageBox: async (options) => prompt(options),
+      showMessageBox: async (...args) => prompt(args.at(-1)),
       showOpenDialog: async () => openDialog(),
     },
     Menu: {
@@ -1304,8 +1304,12 @@ test('fresh packaged Welcome captures one bounded opening and preserves an uncer
           Object.keys(event.properties).sort(),
           [
             '$current_url',
+            '$device_type',
             '$geoip_disable',
             '$host',
+            '$lib',
+            '$os',
+            '$os_version',
             '$pathname',
             '$process_person_profile',
             'analytics_schema',
@@ -1953,6 +1957,252 @@ test('Windows prerequisite recovery keeps the WSL cause and installer failures i
     assert.ok(updatedLog.lastIndexOf(installation.details) > updatedLog.lastIndexOf(details));
   } finally {
     await f.close();
+  }
+});
+
+test('a WSL install that Nod ran reports the first ready private computer once, only while usage sharing is on', async (t) => {
+  const launch = (usageData, storedProfile) =>
+    runningDesktop(
+      t,
+      async (resource) =>
+        new URL(resource).pathname === '/api/session'
+          ? Response.json({ settings: { usageData }, analytics: { enabled: true } })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        packaged: true,
+        buildMetadata: { release: true },
+        allowStart: true,
+        storedProfile,
+        prepareRuntime: async () => ({ environment: {} }),
+      },
+    );
+  const events = (f) => f.nativeAnalytics.filter((item) => item.event === 'wsl_install_changed');
+  const ready = async (f) => {
+    await f.launch();
+    await f.prepare();
+    await waitFor(
+      async () =>
+        assert.ok(
+          JSON.parse(await readFile(join(f.profileRoot, 'wsl-install.json'), 'utf8')).readyAt,
+        ),
+      { attempts: 60, interval: 10 },
+    );
+  };
+  for (const usageData of [false, true]) {
+    const f = await launch(usageData);
+    let reopened;
+    try {
+      await mkdir(f.profileRoot, { recursive: true });
+      await writeFile(
+        join(f.profileRoot, 'wsl-install.json'),
+        JSON.stringify({ requestedAt: '2026-11-30T10:00:00.000Z', trigger: 'manual' }),
+      );
+      await ready(f);
+      if (usageData)
+        await waitFor(() => assert.equal(events(f).length, 1), { attempts: 60, interval: 10 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(events(f).length, usageData ? 1 : 0);
+      if (!usageData) continue;
+      const { status, trigger, ...rest } = events(f)[0].properties;
+      assert.deepEqual({ status, trigger }, { status: 'ready', trigger: 'manual' });
+      assert.deepEqual(
+        Object.keys(rest)
+          .filter((key) => !key.startsWith('$'))
+          .sort(),
+        ['analytics_schema', 'app_version', 'environment', 'route', 'surface'],
+      );
+      await f.close();
+      reopened = await launch(true, f.storage);
+      await ready(reopened);
+      await waitFor(
+        () => {
+          assert.equal(reopened.status().runtime?.phase, 'ready');
+          assert.equal(reopened.status().engineReady, true);
+        },
+        { attempts: 60, interval: 10 },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(events(reopened).length, 0);
+    } finally {
+      await f.close();
+      await reopened?.close();
+    }
+  }
+});
+
+test('the installer hands its WSL install to the app and markers without a trigger stay silent', async (t) => {
+  for (const handoff of [false, true]) {
+    const f = await runningDesktop(
+      t,
+      async (resource) =>
+        new URL(resource).pathname === '/api/session'
+          ? Response.json({ settings: { usageData: true }, analytics: { enabled: true } })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        packaged: true,
+        buildMetadata: { release: true },
+        allowStart: true,
+        prepareRuntime: async () => ({ environment: {} }),
+      },
+    );
+    try {
+      const marker = join(f.profileRoot, 'wsl-install.json');
+      const installer = join(dirname(dirname(f.profileRoot)), 'wsl-installer.json');
+      await mkdir(f.profileRoot, { recursive: true });
+      const old = JSON.stringify({ requestedAt: '2026-11-01T10:00:00.000Z' });
+      await writeFile(marker, old);
+      if (handoff) await writeFile(installer, '{"trigger":"installer"}');
+      await f.launch();
+      await f.prepare();
+      await waitFor(
+        () => {
+          assert.equal(f.status().runtime?.phase, 'ready');
+          assert.equal(f.status().engineReady, true);
+        },
+        { attempts: 60, interval: 10 },
+      );
+      const events = () => f.nativeAnalytics.filter((item) => item.event === 'wsl_install_changed');
+      if (handoff) {
+        await waitFor(() => assert.equal(events().length, 1), { attempts: 60, interval: 10 });
+        assert.deepEqual(
+          { status: events()[0].properties.status, trigger: events()[0].properties.trigger },
+          { status: 'ready', trigger: 'installer' },
+        );
+        const saved = JSON.parse(await readFile(marker, 'utf8'));
+        assert.equal(saved.trigger, 'installer');
+        assert.ok(saved.readyAt);
+        await assert.rejects(readFile(installer), { code: 'ENOENT' });
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.equal(events().length, 0);
+        assert.equal(await readFile(marker, 'utf8'), old);
+      }
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test('a WSL install still waiting for a restart shows the restart step instead of installing again', async (t) => {
+  const f = await runningDesktop(
+    t,
+    async (resource, options) =>
+      new URL(resource).pathname === '/api/account' && options?.method === 'PATCH'
+        ? Response.json({ settings: { usageData: true } })
+        : Response.json({ ok: true }),
+    {
+      initialState: 'fresh',
+      platform: 'win32',
+      allowStart: true,
+      prepareRuntime: async () => {
+        throw Object.assign(new Error('Synthetic WSL missing'), { code: 'NOD_WSL_REQUIRED' });
+      },
+    },
+  );
+  try {
+    await mkdir(f.profileRoot, { recursive: true });
+    await writeFile(join(dirname(dirname(f.profileRoot)), 'wsl-installer.json'), '{}');
+    await f.storage.store.save({ welcome: { usageData: true, continued: true } });
+    await f.launch();
+    await f.prepare();
+    await waitFor(
+      () => {
+        assert.equal(f.status().runtime?.phase, 'error');
+        assert.equal(f.status().runtime?.needsWsl, false);
+      },
+      { attempts: 80, interval: 10 },
+    );
+    const log = await readFile(join(f.profileRoot, 'logs', 'startup.log'), 'utf8').catch(() => '');
+    assert.doesNotMatch(log, /WSL install failed/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('an install from before this version without WSL is asked once more when a chat window opens', async (t) => {
+  const prompts = [];
+  let wslWorks = false;
+  const launch = (storedProfile) =>
+    runningDesktop(
+      t,
+      async (resource) =>
+        new URL(resource).pathname === '/api/session'
+          ? Response.json({
+              settings: { usageData: true, onboardingCompleted: true },
+              analytics: { enabled: true },
+            })
+          : Response.json({ ok: true }),
+      {
+        initialState: 'fresh',
+        platform: 'win32',
+        packaged: true,
+        buildMetadata: { release: true },
+        allowStart: true,
+        storedProfile,
+        prompt: async (options) => {
+          prompts.push(options);
+          return { response: 1 };
+        },
+        prepareRuntime: async () => {
+          if (wslWorks) return { environment: {} };
+          throw Object.assign(new Error('Synthetic WSL missing'), { code: 'NOD_WSL_REQUIRED' });
+        },
+      },
+    );
+  const opened = async (f, phase) => {
+    await f.launch();
+    await f.prepare();
+    await waitFor(() => assert.equal(f.status().runtime?.phase, phase), {
+      attempts: 80,
+      interval: 10,
+    });
+    f.showEngine();
+  };
+  const events = (f) =>
+    f.nativeAnalytics
+      .filter((item) => item.event === 'wsl_install_changed')
+      .map(({ properties: { status, trigger } }) => ({ status, trigger }));
+  const f = await launch();
+  let reopened;
+  let working;
+  try {
+    const marker = join(f.profileRoot, 'wsl-install.json');
+    await mkdir(f.profileRoot, { recursive: true });
+    await writeFile(marker, JSON.stringify({ requestedAt: '2026-11-20T10:00:00.000Z' }));
+    await f.storage.store.save({ onboardingPreferenceStep: 'complete' });
+    await opened(f, 'error');
+    await waitFor(() => assert.equal(prompts.length, 1), { attempts: 80, interval: 10 });
+    await waitFor(
+      () => assert.deepEqual(events(f), [{ status: 'declined', trigger: 'reminder' }]),
+      { attempts: 80, interval: 10 },
+    );
+    const saved = JSON.parse(await readFile(marker, 'utf8'));
+    assert.ok(saved.remindedAt);
+    assert.equal(saved.trigger, undefined);
+    await f.close();
+    reopened = await launch(f.storage);
+    await opened(reopened, 'error');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(prompts.length, 1);
+    await reopened.close();
+    wslWorks = true;
+    working = await launch(f.storage);
+    await opened(working, 'ready');
+    await waitFor(() => assert.equal(working.status().engineReady, true), {
+      attempts: 80,
+      interval: 10,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(events(working), []);
+  } finally {
+    await f.close();
+    await reopened?.close();
+    await working?.close();
   }
 });
 
@@ -5253,7 +5503,7 @@ test('a ready update installs by itself only when Nod is idle, closed and no run
 
 async function fixture(t, platform = 'win32') {
   const directory = await mkdtemp(join(tmpdir(), 'nod-desktop-settings-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10 }));
   const path = join(directory, 'profile', 'settings.json');
   const key = randomBytes(32);
   const encryption = {
@@ -5415,6 +5665,7 @@ test('verified server connections use the desktop ID and require both sharing ga
         {
           initialState: 'fresh',
           packaged: true,
+          platform: 'darwin',
           buildMetadata: { release: true },
           version: '0.1.17',
           prepareRuntime: () => assert.fail('A remote client must not prepare a local runtime.'),
@@ -5483,6 +5734,10 @@ test('verified server connections use the desktop ID and require both sharing ga
           analytics_schema: posthogHost.schemaVersion,
           environment: 'production',
           surface: 'desktop',
+          $lib: 'nod-desktop',
+          $device_type: 'Desktop',
+          $os: 'Mac OS X',
+          $os_version: '0.0.0',
           app_version: '0.1.17',
           route: '/server',
           $current_url: 'https://app.example/server',
@@ -5530,6 +5785,7 @@ test('server consent changes during native capture suppress a verified connectio
         {
           initialState: 'fresh',
           packaged: true,
+          platform: 'darwin',
           buildMetadata: { release: true },
           version: '0.1.17',
           prepareRuntime: () => assert.fail('A remote client must not prepare a local runtime.'),
@@ -13116,4 +13372,94 @@ test('startup status masks overlapping credentials and private roots in one pass
   assert.ok(!review.content.includes('Synthetic Private Owner'));
   assert.ok(!review.content.includes('synthetic-private-cross-tail'));
   assert.ok(!review.content.includes('synthetic-private-path-tail'));
+});
+
+test('runtime wake monitor tolerates a transient thaw failure and recovers an unresponsive engine after sleep', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lifecycleModule = await import('../main/lifecycle.mjs');
+  assert.equal(typeof lifecycleModule.startRuntimeWakeMonitor, 'function');
+  const powerMonitor = new EventEmitter();
+  let isActive = false;
+  let checks = 0;
+  let recoveries = 0;
+  let outcomes = [];
+  let recoveryError;
+  const reported = [];
+  const stop = lifecycleModule.startRuntimeWakeMonitor({
+    powerMonitor,
+    retryDelayMs: 500,
+    active: () => isActive,
+    checkHealth: async () => {
+      checks++;
+      const next = outcomes.shift();
+      if (next instanceof Error) throw next;
+    },
+    recover: async () => {
+      recoveries++;
+      if (recoveryError) throw recoveryError;
+    },
+    onError: (error) => reported.push(error),
+  });
+  t.after(stop);
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  powerMonitor.emit('resume');
+  await settle();
+  assert.equal(checks, 0);
+  assert.equal(recoveries, 0);
+
+  isActive = true;
+  outcomes = [new Error('ECONNREFUSED'), undefined];
+  powerMonitor.emit('resume');
+  await settle();
+  assert.equal(checks, 1);
+  assert.equal(recoveries, 0);
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(checks, 2);
+  assert.equal(recoveries, 0);
+
+  outcomes = [new Error('ETIMEDOUT'), new Error('ETIMEDOUT')];
+  powerMonitor.emit('resume');
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(checks, 4);
+  assert.equal(recoveries, 1);
+  assert.deepEqual(reported, []);
+
+  const stopFailure = new Error('The previous Nod process has not stopped.');
+  recoveryError = stopFailure;
+  outcomes = [new Error('ETIMEDOUT'), new Error('ETIMEDOUT')];
+  powerMonitor.emit('resume');
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(recoveries, 2);
+  assert.deepEqual(reported, [stopFailure]);
+  recoveryError = undefined;
+  outcomes = [undefined];
+  powerMonitor.emit('resume');
+  await settle();
+  assert.equal(checks, 7);
+  assert.equal(recoveries, 2);
+  assert.deepEqual(reported, [stopFailure]);
+
+  outcomes = [new Error('ETIMEDOUT'), undefined];
+  powerMonitor.emit('resume');
+  await settle();
+  assert.equal(checks, 8);
+  stop();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(checks, 8);
+  assert.equal(recoveries, 2);
+
+  outcomes = [new Error('ETIMEDOUT'), new Error('ETIMEDOUT')];
+  powerMonitor.emit('resume');
+  await settle();
+  assert.equal(checks, 8);
+  assert.equal(recoveries, 2);
 });
