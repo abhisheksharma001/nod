@@ -4064,6 +4064,99 @@ try {
   assert.equal(result.exitCode, 0, result.stderr);
 });
 
+test('local transcription gives Whisper every detected language in a form the library accepts', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'nod-speech-language-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const harness = join(root, 'worker.mjs');
+  await writeFile(
+    harness,
+    `import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { createRequire, stripTypeScriptTypes } from 'node:module';
+import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
+import { pathToFileURL } from 'node:url';
+const workerPath = process.argv[2];
+const hf = await import(pathToFileURL(createRequire(workerPath).resolve('@huggingface/transformers')));
+const config = {
+  decoder_start_token_id: 50258,
+  lang_to_id: { '<|en|>': 50259, '<|haw|>': 50352 },
+  task_to_id: { transcribe: 50359 },
+  no_timestamps_token_id: 50363,
+  is_multilingual: true,
+};
+let spoken;
+let accepted;
+let rejected;
+let sent;
+const handlers = new Map();
+const model = async () => {
+  const data = new Float32Array(50400);
+  data[config.lang_to_id['<|' + spoken + '|>']] = 10;
+  return { logits: { data } };
+};
+model.generation_config = config;
+const transcriber = async (samples, options) => {
+  try {
+    accepted = hf.WhisperForConditionalGeneration.prototype._retrieve_init_tokens.call({}, { ...config, language: options.language, task: options.task, return_timestamps: options.return_timestamps })[1];
+  } catch (error) {
+    rejected = error.message;
+    throw error;
+  }
+  return { text: 'synthetic transcript' };
+};
+transcriber.model = model;
+transcriber.processor = async () => ({});
+transcriber.tokenizer = { convert_tokens_to_ids: () => undefined };
+const context = createContext({
+  process: { argv: ['node', 'worker', 'cache'], send: (value) => { sent = value; }, on: (name, fn) => handlers.set(name, fn), exit: () => { throw Error('unexpected exit'); } },
+  Float32Array, Uint8Array, BigInt, AbortSignal, fetch,
+});
+const worker = new SourceTextModule(stripTypeScriptTypes(await fs.readFile(workerPath, 'utf8')), { context });
+const modules = {
+  'node:crypto': { createHash }, 'node:fs/promises': fs, 'node:path': path,
+  '@huggingface/transformers': { env: { backends: { onnx: {} } }, pipeline: async () => transcriber, Tensor: hf.Tensor, AutoTokenizer: {}, StyleTextToSpeech2Model: {} },
+  '@pedrobef/vozz/g2p': { phonemize: () => {} },
+  './phonemizer.ts': { phonemizeSpeech: () => {} }, './models.ts': { localSpeechModels: [] },
+  './audio.ts': { decodeLocalAudio: async () => new Float32Array(16000) },
+  './ogg-opus.ts': { encodeOggOpus: () => {} },
+  './cache.ts': { localSpeechCacheMarker: '{}', localTranscriptionCacheMarker: '{}', matchesSpeechFile: async () => true, verifySpeechCache: async () => true },
+};
+await worker.link(async (specifier) => {
+  const exports = modules[specifier];
+  assert.ok(exports, specifier);
+  return new SyntheticModule(Object.keys(exports), function () {
+    for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+  }, { context });
+});
+await worker.evaluate();
+let id = 0;
+for (const language of ['en', 'haw']) {
+  spoken = language;
+  accepted = undefined;
+  rejected = undefined;
+  sent = undefined;
+  await handlers.get('message')({ id: ++id, method: 'transcribe', bytes: new Uint8Array(1), mimeType: 'audio/ogg' });
+  assert.equal(sent.type, 'text', language + ': ' + (rejected ?? JSON.stringify(sent)));
+  assert.equal(accepted, config.lang_to_id['<|' + language + '|>']);
+}
+`,
+  );
+  const result = await runProcess(
+    process.execPath,
+    [
+      '--experimental-vm-modules',
+      '--import',
+      import.meta.resolve('tsx'),
+      harness,
+      fileURLToPath(new URL('../src/providers/local-speech/worker.ts', import.meta.url)),
+    ],
+    { timeoutMs: 30_000 },
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+});
+
 test('local speech encodes OGG/Opus audio and finds the silence token without loading a model', async () => {
   const { PreTrainedTokenizer } = await import('@huggingface/transformers');
   const samples = Float32Array.from(
