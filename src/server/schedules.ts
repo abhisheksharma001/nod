@@ -349,15 +349,10 @@ export function createSchedules(dependencies: ScheduleDependencies) {
     try {
       return previewFrom(from);
     } catch (error) {
-      try {
-        const change = nextZoneOffsetChange(timeZone, from);
-        if (change !== null) {
-          const retryFrom = new Date(change - 1);
-          const next = previewFrom(retryFrom);
-          if (next && next > retryFrom) return next;
-        }
-      } catch {}
-      throw error;
+      if (!(error instanceof Error) || !error.message.includes('loop limit exceeded')) throw error;
+      const change = nextZoneOffsetChange(timeZone, from);
+      if (change === null) throw error;
+      return previewFrom(new Date(change - 1));
     }
   }
 
