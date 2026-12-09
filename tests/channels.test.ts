@@ -1588,8 +1588,7 @@ test('Telegram voice, contact and location replies still send when the message t
           ? JSON.parse(String(body)).reply_parameters
           : undefined;
     const reply = (typeof raw === 'string' ? JSON.parse(raw) : raw) as
-      | { message_id: number; allow_sending_without_reply?: boolean }
-      | undefined;
+      { message_id: number; allow_sending_without_reply?: boolean } | undefined;
     if (reply?.message_id === 41 && !reply.allow_sending_without_reply)
       return Response.json(
         { ok: false, error_code: 400, description: 'Bad Request: message to be replied not found' },
