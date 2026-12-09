@@ -1588,7 +1588,8 @@ test('Telegram voice, contact and location replies still send when the message t
           ? JSON.parse(String(body)).reply_parameters
           : undefined;
     const reply = (typeof raw === 'string' ? JSON.parse(raw) : raw) as
-      { message_id: number; allow_sending_without_reply?: boolean } | undefined;
+      | { message_id: number; allow_sending_without_reply?: boolean }
+      | undefined;
     if (reply?.message_id === 41 && !reply.allow_sending_without_reply)
       return Response.json(
         { ok: false, error_code: 400, description: 'Bad Request: message to be replied not found' },
@@ -3935,7 +3936,7 @@ test('on-device speech decodes a real WAV into bounded mono samples and refuses 
   });
 });
 
-test('local speech distinguishes tokenizer overflow before inference from waveform duration failures', async (t) => {
+test('local speech distinguishes tokenizer overflow before inference from waveform duration failures and gives Whisper each detected language in a form the library accepts', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'nod-speech-limits-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const harness = join(root, 'worker.mjs');
@@ -3966,7 +3967,34 @@ let inferenceCalls = 0;
 let sampleCount = 24000;
 let modelFailure = false;
 let sent;
+let spoken;
+let accepted;
+let rejected;
 const handlers = new Map();
+const whisper = {
+  decoder_start_token_id: 50258,
+  lang_to_id: { '<|en|>': 50259, '<|haw|>': 50352 },
+  task_to_id: { transcribe: 50359 },
+  no_timestamps_token_id: 50363,
+  is_multilingual: true,
+};
+const transcriber = Object.assign(async (samples, options) => {
+  try {
+    accepted = hf.WhisperForConditionalGeneration.prototype._retrieve_init_tokens.call({}, { ...whisper, ...options })[1];
+  } catch (error) {
+    rejected = error.message;
+    throw error;
+  }
+  return { text: 'synthetic transcript' };
+}, {
+  model: Object.assign(async () => {
+    const data = new Float32Array(50400);
+    data[whisper.lang_to_id['<|' + spoken + '|>']] = 10;
+    return { logits: { data } };
+  }, { generation_config: whisper }),
+  processor: async () => ({}),
+  tokenizer: { convert_tokens_to_ids: () => undefined },
+});
 const context = createContext({
   process: { argv: ['node', 'worker', cache], send: (value) => { sent = value; }, on: (name, fn) => handlers.set(name, fn), exit: () => { throw Error('unexpected exit'); } },
   Float32Array, Uint8Array, BigInt, AbortSignal, fetch,
@@ -3976,7 +4004,7 @@ const worker = new SourceTextModule(stripTypeScriptTypes(source), { context });
 const modules = {
   'node:crypto': { createHash }, 'node:fs/promises': fs, 'node:path': path,
   '@huggingface/transformers': {
-    env: { backends: { onnx: {} } }, pipeline: async () => ({}),
+    env: { backends: { onnx: {} } }, pipeline: async () => transcriber,
     Tensor: hf.Tensor,
     AutoTokenizer: { from_pretrained: async () => tokenizer },
     StyleTextToSpeech2Model: { from_pretrained: async () => async () => {
@@ -3987,7 +4015,7 @@ const modules = {
   },
   '@pedrobef/vozz/g2p': { phonemize: () => { throw new Error('unused language'); } },
   './phonemizer.ts': { phonemizeSpeech }, './models.ts': { localSpeechModels: [] },
-  './audio.ts': { decodeLocalAudio: () => { throw new Error('unused decoder'); } },
+  './audio.ts': { decodeLocalAudio: async () => new Float32Array(16000) },
   './ogg-opus.ts': { encodeOggOpus },
   './cache.ts': { localSpeechCacheMarker: '{}', localTranscriptionCacheMarker: '{}', matchesSpeechFile: async () => true, verifySpeechCache: async () => true },
 };
@@ -4005,6 +4033,13 @@ async function synthesize(text) {
   inferenceCalls = 0;
   await handlers.get('message')({ id: ++id, method: 'synthesize', voice: 'af_heart', text });
   return sent;
+}
+for (const language of ['en', 'haw']) {
+  spoken = language;
+  accepted = rejected = undefined;
+  await handlers.get('message')({ id: ++id, method: 'transcribe', bytes: new Uint8Array(1), mimeType: 'audio/ogg' });
+  assert.equal(sent.type, 'text', language + ': ' + rejected);
+  assert.equal(accepted, whisper.lang_to_id['<|' + language + '|>']);
 }
 const overflow = '1234567890 '.repeat(27).trim();
 for (const text of [overflow, 'Это короткая проверка речи. Сегодня ясный день и тихая погода. Мы читаем небольшой текст для простой проверки. Проверка завершена успешно.']) {
@@ -4058,99 +4093,6 @@ try {
       harness,
       fileURLToPath(new URL('../src/providers/local-speech/worker.ts', import.meta.url)),
       join(root, 'models'),
-    ],
-    { timeoutMs: 30_000 },
-  );
-  assert.equal(result.exitCode, 0, result.stderr);
-});
-
-test('local transcription gives Whisper every detected language in a form the library accepts', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'nod-speech-language-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const harness = join(root, 'worker.mjs');
-  await writeFile(
-    harness,
-    `import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
-import { createRequire, stripTypeScriptTypes } from 'node:module';
-import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
-import { pathToFileURL } from 'node:url';
-const workerPath = process.argv[2];
-const hf = await import(pathToFileURL(createRequire(workerPath).resolve('@huggingface/transformers')));
-const config = {
-  decoder_start_token_id: 50258,
-  lang_to_id: { '<|en|>': 50259, '<|haw|>': 50352 },
-  task_to_id: { transcribe: 50359 },
-  no_timestamps_token_id: 50363,
-  is_multilingual: true,
-};
-let spoken;
-let accepted;
-let rejected;
-let sent;
-const handlers = new Map();
-const model = async () => {
-  const data = new Float32Array(50400);
-  data[config.lang_to_id['<|' + spoken + '|>']] = 10;
-  return { logits: { data } };
-};
-model.generation_config = config;
-const transcriber = async (samples, options) => {
-  try {
-    accepted = hf.WhisperForConditionalGeneration.prototype._retrieve_init_tokens.call({}, { ...config, language: options.language, task: options.task, return_timestamps: options.return_timestamps })[1];
-  } catch (error) {
-    rejected = error.message;
-    throw error;
-  }
-  return { text: 'synthetic transcript' };
-};
-transcriber.model = model;
-transcriber.processor = async () => ({});
-transcriber.tokenizer = { convert_tokens_to_ids: () => undefined };
-const context = createContext({
-  process: { argv: ['node', 'worker', 'cache'], send: (value) => { sent = value; }, on: (name, fn) => handlers.set(name, fn), exit: () => { throw Error('unexpected exit'); } },
-  Float32Array, Uint8Array, BigInt, AbortSignal, fetch,
-});
-const worker = new SourceTextModule(stripTypeScriptTypes(await fs.readFile(workerPath, 'utf8')), { context });
-const modules = {
-  'node:crypto': { createHash }, 'node:fs/promises': fs, 'node:path': path,
-  '@huggingface/transformers': { env: { backends: { onnx: {} } }, pipeline: async () => transcriber, Tensor: hf.Tensor, AutoTokenizer: {}, StyleTextToSpeech2Model: {} },
-  '@pedrobef/vozz/g2p': { phonemize: () => {} },
-  './phonemizer.ts': { phonemizeSpeech: () => {} }, './models.ts': { localSpeechModels: [] },
-  './audio.ts': { decodeLocalAudio: async () => new Float32Array(16000) },
-  './ogg-opus.ts': { encodeOggOpus: () => {} },
-  './cache.ts': { localSpeechCacheMarker: '{}', localTranscriptionCacheMarker: '{}', matchesSpeechFile: async () => true, verifySpeechCache: async () => true },
-};
-await worker.link(async (specifier) => {
-  const exports = modules[specifier];
-  assert.ok(exports, specifier);
-  return new SyntheticModule(Object.keys(exports), function () {
-    for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
-  }, { context });
-});
-await worker.evaluate();
-let id = 0;
-for (const language of ['en', 'haw']) {
-  spoken = language;
-  accepted = undefined;
-  rejected = undefined;
-  sent = undefined;
-  await handlers.get('message')({ id: ++id, method: 'transcribe', bytes: new Uint8Array(1), mimeType: 'audio/ogg' });
-  assert.equal(sent.type, 'text', language + ': ' + (rejected ?? JSON.stringify(sent)));
-  assert.equal(accepted, config.lang_to_id['<|' + language + '|>']);
-}
-`,
-  );
-  const result = await runProcess(
-    process.execPath,
-    [
-      '--experimental-vm-modules',
-      '--import',
-      import.meta.resolve('tsx'),
-      harness,
-      fileURLToPath(new URL('../src/providers/local-speech/worker.ts', import.meta.url)),
     ],
     { timeoutMs: 30_000 },
   );
