@@ -33,6 +33,7 @@
   --foreground: var(--black);
   --text-secondary: var(--gray-80);
   --muted-foreground: var(--gray-70);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23676767' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --placeholder: var(--muted-foreground);
   --accent: var(--pink-70);
   --accent-soft: var(--pink-10);
@@ -102,6 +103,8 @@
   --input-radius: 12px;
   --radius-full: 400px;
   --card-radius: 12px;
+  --chat-radius: 22px;
+  --chat-card-border: color-mix(in srgb, var(--foreground) 7%, transparent);
   --dialog-radius: 16px;
   --control-height: 40px;
   --control-height-sm: 32px;
@@ -119,6 +122,7 @@
   --ease-enter: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-reveal: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-travel: cubic-bezier(0.65, 0, 0.35, 1);
+  --glass: color-mix(in srgb, var(--surface) 78%, transparent);
 }
 
 :root[data-theme='dark'] {
@@ -134,6 +138,7 @@
   --foreground: var(--white);
   --text-secondary: var(--gray-30);
   --muted-foreground: var(--gray-40);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23bfbfbf' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   --accent: var(--brand-pink);
   --accent-soft: var(--pink-80);
   --accent-border: var(--pink-70);
@@ -180,6 +185,10 @@
 
 :root[data-theme='dark'] .dialog-content {
   --border: var(--gray-80);
+}
+
+:root[data-theme='dark'] .menu {
+  --hover: var(--control-hover);
 }
 
 @media (max-width: 640px) {
